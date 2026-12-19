@@ -53,11 +53,13 @@ jobs:
       - name: Seed Electron checksums
         run: node scripts/seed-electron-checksums.mjs
 
+      # Same cache path/key shape as package.yml; runner.arch keeps the
+      # arm64 payload separate from the x64 one.
       - name: Restore cached runtime payload
         uses: actions/cache@v4
         with:
-          path: app/runtime-cache
-          key: runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/package-lock.json', 'app/scripts/prepare-runtime.mjs') }}
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
 
       # `predist` builds the renderer; dist.mjs forwards these arguments to
       # electron-builder and always passes --publish never.
@@ -86,13 +88,8 @@ jobs:
           echo "### Linux arm64 deb" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`$(basename "$deb")\` (Architecture: $arch)" >> "$GITHUB_STEP_SUMMARY"
 
-      # Same install + smoke test as the linux job in package.yml.
-      - name: Install deb and smoke-test packed app
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb "./${{ steps.deb.outputs.rel }}"
-          xvfb-run -a node scripts/check-packed.mjs "/opt/DS Bot" --app-version "$(node -p "require('./package.json').version")" --runtime-mode bundled --office
-
+      # Upload before the install/smoke test so the deb is available as an
+      # artifact even if the smoke test fails.
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
         with:
@@ -102,6 +99,19 @@ jobs:
             ${{ steps.deb.outputs.path }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      # Same install + smoke test as the linux job in package.yml:
+      # check-packed.mjs takes the app executable path, not the install dir.
+      - name: Prepare for Chromium sandbox (Ubuntu 24.04 AppArmor userns restriction)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install deb and smoke-test packed app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb "./${{ steps.deb.outputs.rel }}"
+          test -f /usr/share/applications/dsbot.desktop
+          grep -q '^Icon=dsbot$' /usr/share/applications/dsbot.desktop
+          xvfb-run -a node scripts/check-packed.mjs "/opt/DS Bot/dsbot"
 
       - name: Attach deb to the release
         if: github.event_name == 'release'
