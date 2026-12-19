@@ -1,0 +1,115 @@
+name: Linux arm64 deb
+
+# Fork-only workflow (luochaoxi/DS-Bot).
+# Upstream app/electron-builder.yml configures the Linux targets
+# (AppImage + deb) for x64 only, and app/scripts/before-pack.mjs requires
+# the build host architecture to match the target architecture because
+# native modules are rebuilt in place. So this builds the deb natively on
+# an arm64 runner and overrides target/arch on the electron-builder CLI
+# (via app/scripts/dist.mjs, which forwards its arguments) instead of
+# changing any application or packaging configuration.
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-arm64-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build arm64 deb
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Verify arm64 runner
+        run: |
+          uname -a
+          test "$(uname -m)" = "aarch64"
+          test "$(node -p 'process.arch')" = "arm64"
+
+      # Mirrors the linux job in .github/workflows/package.yml.
+      - name: Install dependencies (Electron binary is fetched by electron-builder)
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci --no-audit --no-fund
+
+      - name: Seed Electron checksums
+        run: node scripts/seed-electron-checksums.mjs
+
+      - name: Restore cached runtime payload
+        uses: actions/cache@v4
+        with:
+          path: app/runtime-cache
+          key: runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/package-lock.json', 'app/scripts/prepare-runtime.mjs') }}
+
+      # `predist` builds the renderer; dist.mjs forwards these arguments to
+      # electron-builder and always passes --publish never.
+      - name: Build arm64 deb
+        run: npm run dist -- --linux deb --arm64
+
+      - name: Verify the deb is arm64
+        id: deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t debs < <(find dist-pack -maxdepth 1 -name '*.deb' -print)
+          if [ "${#debs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one .deb in app/dist-pack, found ${#debs[@]}"
+            ls -la dist-pack || true
+            exit 1
+          fi
+          deb="${debs[0]}"
+          arch="$(dpkg-deb -f "$deb" Architecture)"
+          echo "Package: $(dpkg-deb -f "$deb" Package) $(dpkg-deb -f "$deb" Version) ($arch)"
+          test "$arch" = "arm64"
+          (cd dist-pack && sha256sum "$(basename "$deb")" | tee "$(basename "$deb").sha256")
+          ls -lh dist-pack
+          echo "rel=$deb" >> "$GITHUB_OUTPUT"
+          echo "path=app/$deb" >> "$GITHUB_OUTPUT"
+          echo "### Linux arm64 deb" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`$(basename "$deb")\` (Architecture: $arch)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Same install + smoke test as the linux job in package.yml.
+      - name: Install deb and smoke-test packed app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb "./${{ steps.deb.outputs.rel }}"
+          xvfb-run -a node scripts/check-packed.mjs "/opt/DS Bot" --app-version "$(node -p "require('./package.json').version")" --runtime-mode bundled --office
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds-bot-linux-arm64-deb
+          path: |
+            ${{ steps.deb.outputs.path }}
+            ${{ steps.deb.outputs.path }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach deb to the release
+        if: github.event_name == 'release'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release upload "${{ github.event.release.tag_name }}"
+          "${{ steps.deb.outputs.path }}"
+          "${{ steps.deb.outputs.path }}.sha256"
+          --clobber
